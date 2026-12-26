@@ -63,8 +63,8 @@ const allowedOrigins = [
   // Admin panel
   "https://bgmi-admin-panel-9eei.onrender.com",
 
-  // Cloudflare BGMI Admin Panel
-  "https://bgmi-admin-panel.aradhyasingh-73728.workers.dev",
+// New Cloudflare Admin Panel
+"https://bgmi-admin-panel.tournament-esports.workers.dev",
 
 
  
