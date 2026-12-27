@@ -8,6 +8,7 @@ import {
   validateSoloTournamentInput,
   getSoloRankPoints,
   calculateSoloRewardPoints,
+  buildMatchKey,
 } from "./helpers/solo.js";
 import { createSoloRouter } from "./routes/soloAdmin.js";
 
@@ -321,13 +322,37 @@ const statusMap = {
   upcoming: "Upcoming",
   live: "Live",
   completed: "Completed",
+  closed: "Completed",
   cancelled: "Cancelled",
+  canceled: "Cancelled",
 };
 
 function normalizeStatus(value, fallback = "Draft") {
   const key = cleanText(value).toLowerCase();
 
   return statusMap[key] || fallback;
+}
+
+function getEffectiveTournamentStatus(tournament) {
+  if (!tournament || typeof tournament !== "object") return "Draft";
+  const primaryRaw = cleanText(tournament.tournament_status).toLowerCase();
+  const secondaryRaw = cleanText(tournament.status).toLowerCase();
+
+  // Terminal states in either column take precedence so stale values never keep
+  // finalized tournaments stuck in Live/Upcoming or block History eligibility.
+  if (primaryRaw === "completed" || secondaryRaw === "completed" || primaryRaw === "closed" || secondaryRaw === "closed") {
+    return "Completed";
+  }
+  if (
+    primaryRaw === "cancelled" ||
+    primaryRaw === "canceled" ||
+    secondaryRaw === "cancelled" ||
+    secondaryRaw === "canceled"
+  ) {
+    return "Cancelled";
+  }
+
+  return statusMap[primaryRaw] || statusMap[secondaryRaw] || "Draft";
 }
 
 function normalizeTournamentId(value) {
@@ -715,8 +740,11 @@ function toClientTournament(row, joinedPlayers = 0) {
 
     is_hidden: Boolean(row.is_hidden),
 
-    status: row.tournament_status || "Draft",
-    tournament_status: row.tournament_status || "Draft",
+    archived_at: row.archived_at || null,
+    is_archived: Boolean(row.archived_at),
+
+    status: getEffectiveTournamentStatus(row),
+    tournament_status: getEffectiveTournamentStatus(row),
 
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -1139,9 +1167,11 @@ app.get(
       return sendDatabaseError(res, error);
     }
 
+    const visibleAdminRows = (data || []).filter((row) => !row.archived_at);
+
     res.json({
       success: true,
-      tournaments: await attachCounts(data || [], includePlayers),
+      tournaments: await attachCounts(visibleAdminRows, includePlayers),
     });
   })
 );
@@ -1516,7 +1546,7 @@ app.patch(
       if (
         !hidden &&
         ["Cancelled", "Completed", "Live"].includes(
-          tournament.tournament_status
+          getEffectiveTournamentStatus(tournament)
         )
       ) {
         return res.status(409).json({
@@ -1541,7 +1571,7 @@ app.patch(
       if (
         !hidden &&
         ["Cancelled", "Completed", "Live"].includes(
-          tournament.tournament_status
+          getEffectiveTournamentStatus(tournament)
         )
       ) {
         return res.status(409).json({
@@ -1619,9 +1649,10 @@ app.patch(
       });
     }
 
+    const currentStatus = getEffectiveTournamentStatus(tournament);
     if (
-      tournament.tournament_status === "Completed" ||
-      tournament.tournament_status === "Cancelled"
+      currentStatus === "Completed" ||
+      currentStatus === "Cancelled"
     ) {
       return res.status(409).json({
         success: false,
@@ -1658,6 +1689,8 @@ app.patch(
     if (error) {
       return sendDatabaseError(res, error);
     }
+
+    clearPublicCache();
 
     res.json({
       success: true,
@@ -1891,103 +1924,73 @@ app.delete(
       req.query.mode === "history" || req.query.noRefund === "true";
 
     if (isHistoryDelete) {
-      const statusLower = cleanText(
-        tournament.tournament_status || tournament.status
-      ).toLowerCase();
-      const matchDate = cleanText(
-        tournament.date || tournament.match_date
-      ).slice(0, 10);
-      const todayIndia = getIndiaDate();
-      const isPastDate =
-        Boolean(matchDate) &&
-        /^\d{4}-\d{2}-\d{2}$/.test(matchDate) &&
-        matchDate < todayIndia;
+      const effectiveStatus = getEffectiveTournamentStatus(tournament);
       const isHistoryEligible =
-        statusLower === "completed" ||
-        statusLower === "cancelled" ||
-        statusLower === "closed" ||
-        isPastDate;
+        effectiveStatus === "Completed" ||
+        effectiveStatus === "Cancelled";
 
       if (!isHistoryEligible) {
         return res.status(409).json({
           success: false,
           error:
-            "History delete without refund is only allowed for Completed, Cancelled, closed, or past-date tournaments.",
+            "History delete (archive) is only allowed for Completed or Cancelled tournaments.",
+          details: {
+            tournament_id: tournament.tournament_id,
+            tournament_status: tournament.tournament_status ?? null,
+            status: tournament.status ?? null,
+            effective_status: effectiveStatus,
+          },
         });
       }
 
-      const deleteTournamentRow = () =>
-        supabase
-          .from(TABLE)
-          .delete()
-          .eq("tournament_id", tournament.tournament_id);
-
-      let { error: deleteError } = await deleteTournamentRow();
-
-      const isForeignKeyError = (err) =>
-        Boolean(
-          err &&
-            (err.code === "23503" ||
-              String(err.message || "")
-                .toLowerCase()
-                .includes("foreign key"))
-        );
-
-      const isMissingTableOrColumn = (err) =>
-        Boolean(
-          err &&
-            ["42P01", "PGRST205", "42703", "PGRST204"].includes(err.code)
-        );
-
-      // Only clean up child rows referencing tournament_id if a FK constraint blocks delete.
-      // Never touch registeruser or wallet_ledger.
-      if (isForeignKeyError(deleteError)) {
-        const childTargets = [
-          { table: RESULT_TABLE, column: "tournament_id" },
-          { table: JOIN_TABLE, column: "tournament_id" },
-          { table: "match_sessions", column: "tournament_id" },
-          { table: "daily_tournament_rules", column: "source_tournament_id" },
-        ];
-
-        for (const target of childTargets) {
-          const { error: childError } = await supabase
-            .from(target.table)
-            .delete()
-            .eq(target.column, tournament.tournament_id);
-
-          if (childError && !isMissingTableOrColumn(childError)) {
-            console.error(
-              `History delete child cleanup failed (${target.table}):`,
-              childError
-            );
-            return sendDatabaseError(
-              res,
-              childError,
-              `Failed to clean up related records in ${target.table}.`
-            );
-          }
-        }
-
-        const retryResult = await deleteTournamentRow();
-        deleteError = retryResult.error;
+      if (tournament.archived_at) {
+        return res.json({
+          success: true,
+          mode: "history",
+          archived: true,
+          alreadyArchived: true,
+          tournament_id: tournament.tournament_id,
+          archived_at: tournament.archived_at,
+          refunded_players: 0,
+          total_refunded: 0,
+        });
       }
 
-      if (deleteError) {
+      const archivedAt = new Date().toISOString();
+
+      // Soft-delete only: sets archived_at, deletes NO rows, calls NO refund RPC, keeps all triggers intact.
+      const { data: archivedRow, error: archiveError } = await supabase
+        .from(TABLE)
+        .update({
+          archived_at: archivedAt,
+          updated_at: archivedAt,
+        })
+        .eq("tournament_id", tournament.tournament_id)
+        .select("tournament_id, archived_at")
+        .single();
+
+      if (archiveError) {
         return sendDatabaseError(
           res,
-          deleteError,
-          "Failed to delete history tournament."
+          archiveError,
+          "Failed to archive history tournament."
         );
       }
 
-      console.log("History tournament deleted without refund:", {
-        tournamentId: tournament.tournament_id,
+      console.log("History tournament archived without deleting rows or refunding:", {
+        tournamentId: archivedRow.tournament_id,
+        archivedAt: archivedRow.archived_at,
       });
+
+      clearPublicCache();
 
       return res.json({
         success: true,
         mode: "history",
-        tournament_id: tournament.tournament_id,
+        archived: true,
+        alreadyArchived: false,
+        tournament_id: archivedRow.tournament_id,
+        archived_at: archivedRow.archived_at,
         refunded_players: 0,
         total_refunded: 0,
       });
@@ -2543,14 +2546,15 @@ app.post(
       });
     }
 
-    if (tournament.tournament_status === "Cancelled") {
+    const currentStatus = getEffectiveTournamentStatus(tournament);
+    if (currentStatus === "Cancelled") {
       return res.status(409).json({
         success: false,
         error: "Cancelled tournaments cannot be completed.",
       });
     }
 
-    if (tournament.tournament_status === "Completed") {
+    if (currentStatus === "Completed") {
       return res.json({
         success: true,
         alreadyCompleted: true,
@@ -2559,26 +2563,38 @@ app.post(
       });
     }
 
-    const matchKey = getTournamentMatchKey(tournament);
+    let matchKey = getTournamentMatchKey(tournament);
+    const isSoloClassic = isSoloDynamicMode(tournament);
 
-    const [players, results] = await Promise.all([
+    let [players, results] = await Promise.all([
       getTournamentPlayers(tournament.tournament_id, matchKey),
       getTournamentResults(tournament.tournament_id, matchKey),
     ]);
+
+    // Solo helpers build match_key as ID|YYYY-MM-DD|HH:MM (without :00 seconds).
+    if (isSoloClassic && players.length === 0) {
+      const altMatchKey = buildMatchKey(
+        tournament.tournament_id,
+        tournament.date,
+        tournament.time
+      );
+      if (altMatchKey !== matchKey) {
+        const [altPlayers, altResults] = await Promise.all([
+          getTournamentPlayers(tournament.tournament_id, altMatchKey),
+          getTournamentResults(tournament.tournament_id, altMatchKey),
+        ]);
+        if (altPlayers.length > 0) {
+          matchKey = altMatchKey;
+          players = altPlayers;
+          results = altResults;
+        }
+      }
+    }
 
     if (players.length === 0) {
       return res.status(400).json({
         success: false,
         error: "No registered players found.",
-      });
-    }
-
-    if (results.length !== players.length) {
-      return res.status(409).json({
-        success: false,
-        error: "Cannot complete. Results are missing.",
-        registeredPlayers: players.length,
-        savedResults: results.length,
       });
     }
 
@@ -2589,43 +2605,116 @@ app.post(
       ])
     );
 
-    const resultIds = new Set();
+    if (isSoloClassic) {
+      const requiredPrizeRanks = Math.min(10, players.length);
+      const paidRanks = new Map();
+      const unpaidRanks = [];
+      const seenJoinIds = new Set();
 
-    for (const result of results) {
-      const joinId = String(result.join_id);
-      const player = joinMap.get(joinId);
+      for (const result of results) {
+        const joinId = String(result.join_id);
+        const player = joinMap.get(joinId);
+        const rankNum = Number(result.rank_position);
 
-      if (
-        !player ||
-        resultIds.has(joinId) ||
-        result.profile_id !== player.profile_id ||
-        result.match_key !== matchKey ||
-        result.tournament_id !== tournament.tournament_id
-      ) {
+        if (
+          !Number.isInteger(rankNum) ||
+          rankNum < 1 ||
+          rankNum > requiredPrizeRanks
+        ) {
+          // Non-prize ranks (11+ or unranked) are not required for Solo completion.
+          continue;
+        }
+
+        if (
+          !player ||
+          seenJoinIds.has(joinId) ||
+          paidRanks.has(rankNum) ||
+          unpaidRanks.includes(rankNum) ||
+          result.profile_id !== player.profile_id ||
+          result.match_key !== matchKey ||
+          result.tournament_id !== tournament.tournament_id
+        ) {
+          return res.status(409).json({
+            success: false,
+            error: "Player result validation failed for a prize rank.",
+            rank: rankNum,
+          });
+        }
+
+        seenJoinIds.add(joinId);
+
+        if (result.status !== "paid" || !result.paid_at) {
+          unpaidRanks.push(rankNum);
+          continue;
+        }
+
+        paidRanks.set(rankNum, joinId);
+      }
+
+      const missingRanks = [];
+      for (let rank = 1; rank <= requiredPrizeRanks; rank += 1) {
+        if (!paidRanks.has(rank) && !unpaidRanks.includes(rank)) {
+          missingRanks.push(rank);
+        }
+      }
+
+      if (missingRanks.length > 0 || unpaidRanks.length > 0) {
         return res.status(409).json({
           success: false,
-          error: "Player result validation failed.",
+          error: `All prize ranks (1 to ${requiredPrizeRanks}) must be paid before completing this Solo tournament.`,
+          requiredPrizeRanks,
+          missingRanks,
+          unpaidRanks: unpaidRanks.sort((a, b) => a - b),
+        });
+      }
+    } else {
+      if (results.length !== players.length) {
+        return res.status(409).json({
+          success: false,
+          error: "Cannot complete. Results are missing.",
+          registeredPlayers: players.length,
+          savedResults: results.length,
         });
       }
 
-      resultIds.add(joinId);
+      const resultIds = new Set();
 
-      if (
-        result.status !== "paid" ||
-        !result.paid_at
-      ) {
+      for (const result of results) {
+        const joinId = String(result.join_id);
+        const player = joinMap.get(joinId);
+
+        if (
+          !player ||
+          resultIds.has(joinId) ||
+          result.profile_id !== player.profile_id ||
+          result.match_key !== matchKey ||
+          result.tournament_id !== tournament.tournament_id
+        ) {
+          return res.status(409).json({
+            success: false,
+            error: "Player result validation failed.",
+          });
+        }
+
+        resultIds.add(joinId);
+
+        if (
+          result.status !== "paid" ||
+          !result.paid_at
+        ) {
+          return res.status(409).json({
+            success: false,
+            error: "All player winnings must be paid before completion.",
+          });
+        }
+      }
+
+      if (resultIds.size !== players.length) {
         return res.status(409).json({
           success: false,
-          error: "All player winnings must be paid before completion.",
+          error: "One or more player results are missing.",
         });
       }
-    }
-
-    if (resultIds.size !== players.length) {
-      return res.status(409).json({
-        success: false,
-        error: "One or more player results are missing.",
-      });
     }
 
     const { data, error } = await supabase
@@ -2664,6 +2753,8 @@ app.post(
         tournament: toClientTournament(latest, players.length),
       });
     }
+
+    clearPublicCache();
 
     res.json({
       success: true,
@@ -2713,7 +2804,7 @@ app.get(
 
       return (
         tournament &&
-        tournament.tournament_status === "Live" &&
+        getEffectiveTournamentStatus(tournament) === "Live" &&
         join.match_key &&
         join.match_key === safeMatchKey(tournament)
       );
@@ -2802,7 +2893,7 @@ app.get(
 
       return (
         tournament &&
-        tournament.tournament_status === "Completed" &&
+        getEffectiveTournamentStatus(tournament) === "Completed" &&
         join.match_key
       );
     });
@@ -2898,7 +2989,7 @@ app.get(
         const { data, error } = await supabase
           .from(TABLE)
           .select(
-            "tournament_id,tournament_name,game_mode,match_type,map,date,time,entry_fee,prize_pool,per_kill,slots,rules,image_url,published,is_hidden,tournament_status,created_at,updated_at"
+            "tournament_id,tournament_name,game_mode,match_type,map,date,time,entry_fee,prize_pool,per_kill,slots,rules,image_url,published,is_hidden,status,tournament_status,created_at,updated_at"
           )
           .eq("published", true)
           .eq("is_hidden", false)
@@ -2909,9 +3000,13 @@ app.get(
 
         if (error) throwDatabaseError(error);
 
+        const activeUpcoming = (data || []).filter(
+          (row) => getEffectiveTournamentStatus(row) === "Upcoming"
+        );
+
         return {
           success: true,
-          tournaments: await attachCounts(data || []),
+          tournaments: await attachCounts(activeUpcoming),
         };
       }
     );
@@ -2934,7 +3029,7 @@ app.get(
         const { data, error } = await supabase
           .from(TABLE)
           .select(
-            "tournament_id,tournament_name,game_mode,match_type,map,date,time,entry_fee,prize_pool,per_kill,slots,rules,image_url,published,is_hidden,tournament_status,created_at,updated_at"
+            "tournament_id,tournament_name,game_mode,match_type,map,date,time,entry_fee,prize_pool,per_kill,slots,rules,image_url,published,is_hidden,status,tournament_status,created_at,updated_at"
           )
           .eq("tournament_status", "Live")
           .eq("is_hidden", false)
@@ -2943,9 +3038,13 @@ app.get(
 
         if (error) throwDatabaseError(error);
 
+        const activeLive = (data || []).filter(
+          (row) => getEffectiveTournamentStatus(row) === "Live"
+        );
+
         return {
           success: true,
-          tournaments: await attachCounts(data || []),
+          tournaments: await attachCounts(activeLive),
         };
       }
     );
@@ -2968,9 +3067,9 @@ app.get(
         const { data: tournaments, error } = await supabase
           .from(TABLE)
           .select(
-            "tournament_id,tournament_name,game_mode,match_type,map,date,time,entry_fee,prize_pool,per_kill,slots,published,is_hidden,tournament_status,created_at,updated_at"
+            "tournament_id,tournament_name,game_mode,match_type,map,date,time,entry_fee,prize_pool,per_kill,slots,published,is_hidden,status,tournament_status,created_at,updated_at"
           )
-          .eq("tournament_status", "Completed")
+          .in("tournament_status", ["Completed", "Cancelled"])
           .eq("is_hidden", false)
           .order("date", { ascending: false })
           .order("time", { ascending: false });
@@ -3008,7 +3107,7 @@ app.get(
           (result) => result.match_key
         );
 
-        const history = keyed.map(({ tournament, key }) => {
+        const allHistoryEntries = keyed.map(({ tournament, key }) => {
           const players = (key && playersByKey.get(key)) || [];
 
           const resultMap = new Map(
@@ -3034,9 +3133,17 @@ app.get(
           };
         });
 
+        const history = allHistoryEntries.filter(
+          (entry) => entry.tournament_status === "Completed"
+        );
+        const cancelled = allHistoryEntries.filter(
+          (entry) => entry.tournament_status === "Cancelled"
+        );
+
         return {
           success: true,
           history,
+          cancelled,
         };
       }
     );
