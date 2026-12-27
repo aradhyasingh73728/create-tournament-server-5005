@@ -1880,6 +1880,112 @@ app.delete(
       });
     }
 
+    const isHistoryDelete =
+      req.query.mode === "history" || req.query.noRefund === "true";
+
+    if (isHistoryDelete) {
+      const statusLower = cleanText(
+        tournament.tournament_status || tournament.status
+      ).toLowerCase();
+      const matchDate = cleanText(
+        tournament.date || tournament.match_date
+      ).slice(0, 10);
+      const todayIndia = getIndiaDate();
+      const isPastDate =
+        Boolean(matchDate) &&
+        /^\d{4}-\d{2}-\d{2}$/.test(matchDate) &&
+        matchDate < todayIndia;
+      const isHistoryEligible =
+        statusLower === "completed" ||
+        statusLower === "cancelled" ||
+        statusLower === "closed" ||
+        isPastDate;
+
+      if (!isHistoryEligible) {
+        return res.status(409).json({
+          success: false,
+          error:
+            "History delete without refund is only allowed for Completed, Cancelled, closed, or past-date tournaments.",
+        });
+      }
+
+      const deleteTournamentRow = () =>
+        supabase
+          .from(TABLE)
+          .delete()
+          .eq("tournament_id", tournament.tournament_id);
+
+      let { error: deleteError } = await deleteTournamentRow();
+
+      const isForeignKeyError = (err) =>
+        Boolean(
+          err &&
+            (err.code === "23503" ||
+              String(err.message || "")
+                .toLowerCase()
+                .includes("foreign key"))
+        );
+
+      const isMissingTableOrColumn = (err) =>
+        Boolean(
+          err &&
+            ["42P01", "PGRST205", "42703", "PGRST204"].includes(err.code)
+        );
+
+      // Only clean up child rows referencing tournament_id if a FK constraint blocks delete.
+      // Never touch registeruser or wallet_ledger.
+      if (isForeignKeyError(deleteError)) {
+        const childTargets = [
+          { table: RESULT_TABLE, column: "tournament_id" },
+          { table: JOIN_TABLE, column: "tournament_id" },
+          { table: "match_sessions", column: "tournament_id" },
+          { table: "daily_tournament_rules", column: "source_tournament_id" },
+        ];
+
+        for (const target of childTargets) {
+          const { error: childError } = await supabase
+            .from(target.table)
+            .delete()
+            .eq(target.column, tournament.tournament_id);
+
+          if (childError && !isMissingTableOrColumn(childError)) {
+            console.error(
+              `History delete child cleanup failed (${target.table}):`,
+              childError
+            );
+            return sendDatabaseError(
+              res,
+              childError,
+              `Failed to clean up related records in ${target.table}.`
+            );
+          }
+        }
+
+        const retryResult = await deleteTournamentRow();
+        deleteError = retryResult.error;
+      }
+
+      if (deleteError) {
+        return sendDatabaseError(
+          res,
+          deleteError,
+          "Failed to delete history tournament."
+        );
+      }
+
+      console.log("History tournament deleted without refund:", {
+        tournamentId: tournament.tournament_id,
+      });
+
+      return res.json({
+        success: true,
+        mode: "history",
+        tournament_id: tournament.tournament_id,
+        refunded_players: 0,
+        total_refunded: 0,
+      });
+    }
+
     const { data, error } = await supabase.rpc(
       "admin_refund_and_delete_tournament",
       {
