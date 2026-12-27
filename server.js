@@ -88,8 +88,15 @@ const allowedOrigins = [
   // Cloudflare BGMI frontend
 "https://bgmi-esports.aradhyasingh-73728.workers.dev",
 
-// New BGMI tournament frontend
-"https://bgmi.tournament-esports.workers.dev",
+  // New BGMI tournament frontend
+  "https://bgmi.tournament-esports.workers.dev",
+
+  // AI Studio dev frontend
+  "https://ais-dev-3qvdfagssai4syaymlgskp-584659512670.asia-east1.run.app",
+
+  // Crimson Arena Admin Panel (AI Studio dev & preview)
+  "https://ais-dev-et2g453ojhv4pjzd7fbraa-584659512670.asia-east1.run.app",
+  "https://ais-pre-et2g453ojhv4pjzd7fbraa-584659512670.asia-east1.run.app",
 
   ...(process.env.EXTRA_ALLOWED_ORIGINS || "")
     .split(",")
