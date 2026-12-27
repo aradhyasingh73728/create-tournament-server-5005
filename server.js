@@ -6,6 +6,8 @@ import { requireAdmin } from "./middleware/requireAdmin.js";
 import {
   isSoloDynamicMode,
   validateSoloTournamentInput,
+  getSoloRankPoints,
+  calculateSoloRewardPoints,
 } from "./helpers/solo.js";
 import { createSoloRouter } from "./routes/soloAdmin.js";
 
@@ -2056,7 +2058,24 @@ app.put(
       ])
     );
 
+    const isSoloClassic = isSoloDynamicMode(tournament);
+    const soloTotalPointsFromJoins = registeredPlayers.reduce((sum, player) => {
+      const value =
+        player.entry_fee_paid !== undefined && player.entry_fee_paid !== null
+          ? Number(player.entry_fee_paid)
+          : Number(tournament.entry_fee || 0);
+      return sum + (Number.isFinite(value) && value > 0 ? value : 0);
+    }, 0);
+    const soloTotalPoints =
+      soloTotalPointsFromJoins > 0
+        ? soloTotalPointsFromJoins
+        : Number(tournament.prize_pool || 0);
+    const soloRewardSummary = isSoloClassic
+      ? calculateSoloRewardPoints(soloTotalPoints, registeredPlayers.length)
+      : null;
+
     const submittedIds = new Set();
+    const seenSoloRanks = new Set();
     const rowsToSave = [];
 
     try {
@@ -2106,6 +2125,53 @@ app.put(
                 1,
                 true
               );
+
+        if (isSoloClassic) {
+          if (rankPosition !== null) {
+            if (seenSoloRanks.has(rankPosition)) {
+              return res.status(400).json({
+                success: false,
+                error: `Duplicate rank position #${rankPosition}.`,
+              });
+            }
+            seenSoloRanks.add(rankPosition);
+          }
+
+          // Authoritative server-side Solo reward points calculation.
+          // Ignore any frontend-supplied points, totals, prizes, or payouts.
+          const points = getSoloRankPoints(
+            soloTotalPoints,
+            registeredPlayers.length,
+            rankPosition
+          );
+          const isWinner = rankPosition === 1;
+
+          rowsToSave.push({
+            tournament_id: tournament.tournament_id,
+            match_key: matchKey,
+            join_id: player.id,
+
+            bgmi_id: player.bgmi_id || "",
+            profile_id: player.profile_id,
+            player_name: player.player_name || "",
+
+            kills,
+            rank_position: rankPosition,
+            points,
+
+            is_winner: isWinner,
+
+            per_kill: 0,
+            kill_amount: 0,
+            winner_prize: 0,
+            total_winning: 0,
+
+            status: "draft",
+            paid_at: null,
+            updated_at: new Date().toISOString(),
+          });
+          continue;
+        }
 
         const points = numberValue(
           submitted.points,
@@ -2184,6 +2250,7 @@ app.put(
       message: "All player results saved successfully.",
       savedCount: data?.length || rowsToSave.length,
       results: data || [],
+      ...(soloRewardSummary ? { rewardSummary: soloRewardSummary } : {}),
     });
   })
 );

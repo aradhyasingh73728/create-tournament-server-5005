@@ -1,6 +1,7 @@
 export const SOLO_COMMISSION_PERCENT = 20;
-export const SOLO_POOL_PERCENT = 80;
-export const SOLO_RANK_WEIGHTS = [19, 10, 5, 2, 2, 2, 2, 2, 2, 2];
+export const SOLO_RANK_SHARES = [200, 100, 50, 7, 7, 7, 7, 7, 7, 7];
+export const SOLO_RANK_WEIGHTS = SOLO_RANK_SHARES;
+export const SOLO_SHARE_BASE = 600;
 
 export function isSoloDynamicMode(tournament) {
   if (!tournament || typeof tournament !== "object") return false;
@@ -20,36 +21,94 @@ export function buildMatchKey(tournamentId, date, time) {
   return `${idPart}|${datePart}|${timePart}`;
 }
 
-export function calculateSoloPayouts(collectionAmount, playerCount = 10) {
-  const numeric = Number(collectionAmount);
-  const collection = Number.isFinite(numeric) && numeric > 0 ? numeric : 0;
-  const count = Math.max(0, Math.floor(Number(playerCount) || 0));
-  const usedCount = Math.min(SOLO_RANK_WEIGHTS.length, count);
-  const usedWeights = SOLO_RANK_WEIGHTS.slice(0, usedCount);
-  const totalWeight = usedWeights.reduce((sum, w) => sum + w, 0);
-  const pool =
-    collection > 0 && usedCount > 0
-      ? Math.floor((collection * SOLO_POOL_PERCENT) / 100)
-      : 0;
+export function getSoloRankPoints(totalPoints, playerCount, rank) {
+  const numericTotal = Number(totalPoints);
+  const total =
+    Number.isFinite(numericTotal) && numericTotal > 0 ? numericTotal : 0;
+  const numericRank = Number(rank);
 
-  const prizes = usedWeights.map((weight, index) => ({
+  if (
+    !Number.isInteger(numericRank) ||
+    numericRank < 1 ||
+    numericRank > SOLO_RANK_SHARES.length
+  ) {
+    return 0;
+  }
+
+  const usedCount = Math.min(
+    SOLO_RANK_SHARES.length,
+    Math.max(0, Math.floor(Number(playerCount) || 0))
+  );
+
+  if (numericRank > usedCount || total <= 0) {
+    return 0;
+  }
+
+  return Math.floor(
+    (total * SOLO_RANK_SHARES[numericRank - 1]) / SOLO_SHARE_BASE
+  );
+}
+
+export function calculateSoloRewardPoints(totalPoints, playerCount = 10) {
+  const numericTotal = Number(totalPoints);
+  const total =
+    Number.isFinite(numericTotal) && numericTotal > 0 ? numericTotal : 0;
+  const count = Math.max(0, Math.floor(Number(playerCount) || 0));
+  const usedCount = Math.min(SOLO_RANK_SHARES.length, count);
+
+  if (usedCount <= 0 || total <= 0) {
+    return {
+      playerCount: count,
+      usedCount,
+      shareBase: SOLO_SHARE_BASE,
+      totalPoints: total,
+      used: [],
+      rewards: [],
+      sumPoints: 0,
+      remaining: total,
+    };
+  }
+
+  const used = SOLO_RANK_SHARES.slice(0, usedCount);
+
+  const rewards = used.map((share, index) => ({
     rank: index + 1,
-    weight,
-    prize: totalWeight > 0 ? Math.floor((pool * weight) / totalWeight) : 0,
+    share,
+    points: Math.floor((total * share) / SOLO_SHARE_BASE),
   }));
 
-  const sumPrizes = prizes.reduce((sum, item) => sum + item.prize, 0);
-  const commission = Math.round((collection - sumPrizes) * 100) / 100;
+  const sumPoints = rewards.reduce((sum, item) => sum + item.points, 0);
+  const remaining = Math.round((total - sumPoints) * 100) / 100;
 
   return {
     playerCount: count,
     usedCount,
-    totalWeight,
-    collection,
-    pool,
+    shareBase: SOLO_SHARE_BASE,
+    totalPoints: total,
+    used,
+    rewards,
+    sumPoints,
+    remaining,
+  };
+}
+
+export function calculateSoloPayouts(totalPoints, playerCount = 10) {
+  const result = calculateSoloRewardPoints(totalPoints, playerCount);
+  const prizes = result.rewards.map((item) => ({
+    rank: item.rank,
+    weight: item.share,
+    prize: item.points,
+  }));
+
+  return {
+    playerCount: result.playerCount,
+    usedCount: result.usedCount,
+    totalWeight: SOLO_SHARE_BASE,
+    collection: result.totalPoints,
+    pool: result.totalPoints,
     prizes,
-    sumPrizes,
-    commission,
+    sumPrizes: result.sumPoints,
+    commission: result.remaining,
   };
 }
 
