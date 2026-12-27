@@ -1,14 +1,18 @@
-import cron from "node-cron";
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
-import jwt from "jsonwebtoken";
 import { createClient } from "@supabase/supabase-js";
+import { requireAdmin } from "./middleware/requireAdmin.js";
+import {
+  isSoloDynamicMode,
+  validateSoloTournamentInput,
+} from "./helpers/solo.js";
+import { createSoloRouter } from "./routes/soloAdmin.js";
 
 dotenv.config();
 
 const app = express();
-const PORT = Number(process.env.PORT) || 5005;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
@@ -32,19 +36,30 @@ app.use(express.json({ limit: "1mb" }));
 // ENVIRONMENT VALIDATION
 // ==================================================
 
-const requiredEnv = [
-  "SUPABASE_URL",
-  "SUPABASE_SERVICE_ROLE_KEY",
-  "JWT_SECRET",
-];
-
-const missingEnv = requiredEnv.filter(
-  (key) => !process.env[key]?.trim()
+const supabaseConfigured = Boolean(
+  process.env.SUPABASE_URL?.trim() &&
+  process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
+);
+const adminAuthConfigured = Boolean(
+  process.env.ADMIN_JWT_SECRET?.trim() ||
+  process.env.JWT_SECRET?.trim() ||
+  process.env.ADMIN_AUTH_URL?.trim()
 );
 
+const missingEnv = [];
+if (!process.env.SUPABASE_URL?.trim()) missingEnv.push("SUPABASE_URL");
+if (!process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()) {
+  missingEnv.push("SUPABASE_SERVICE_ROLE_KEY");
+}
+if (!adminAuthConfigured) {
+  missingEnv.push("ADMIN_JWT_SECRET");
+}
+
 if (missingEnv.length) {
-  console.error("Missing environment variables:", missingEnv);
-  process.exit(1);
+  console.warn(
+    "[AI Studio] Missing environment variables (running with degraded mode):",
+    missingEnv
+  );
 }
 
 
@@ -108,16 +123,77 @@ app.use(
 // SUPABASE
 // ==================================================
 
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY,
-  {
-    auth: {
-      autoRefreshToken: false,
-      persistSession: false,
-    },
+function createUnconfiguredSupabaseClient() {
+  const unconfiguredError = {
+    message:
+      "Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+  };
+
+  function createQueryBuilder(isWrite = false, isHeadCount = false) {
+    const resolveResult = (mode) => {
+      if (isWrite) {
+        return { data: null, error: unconfiguredError, count: 0 };
+      }
+      if (mode === "single" || mode === "maybeSingle") {
+        return { data: null, error: null, count: 0 };
+      }
+      return { data: isHeadCount ? null : [], error: null, count: 0 };
+    };
+
+    const builder = {
+      select(_cols, options) {
+        if (options?.head) {
+          return createQueryBuilder(isWrite, true);
+        }
+        return builder;
+      },
+      eq: () => builder,
+      neq: () => builder,
+      gt: () => builder,
+      gte: () => builder,
+      lt: () => builder,
+      lte: () => builder,
+      in: () => builder,
+      order: () => builder,
+      limit: () => builder,
+      range: () => builder,
+      single: async () => resolveResult("single"),
+      maybeSingle: async () => resolveResult("maybeSingle"),
+      then(resolve, reject) {
+        return Promise.resolve(resolveResult("list")).then(resolve, reject);
+      },
+    };
+
+    return builder;
   }
-);
+
+  return {
+    from() {
+      return {
+        select: (_cols, options) =>
+          createQueryBuilder(false, Boolean(options?.head)),
+        insert: () => createQueryBuilder(true),
+        update: () => createQueryBuilder(true),
+        upsert: () => createQueryBuilder(true),
+        delete: () => createQueryBuilder(true),
+      };
+    },
+    rpc: async () => ({ data: null, error: unconfiguredError }),
+  };
+}
+
+const supabase = supabaseConfigured
+  ? createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_SERVICE_ROLE_KEY,
+      {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+        },
+      }
+    )
+  : createUnconfiguredSupabaseClient();
 
 const TABLE = "create_tournament";
 const JOIN_TABLE = "tournament_joins";
@@ -182,53 +258,8 @@ function throwDatabaseError(error, message = "Database operation failed.") {
 
 // ==================================================
 // ADMIN AUTHENTICATION
+// Imported from ./middleware/requireAdmin.js
 // ==================================================
-
-function requireAdmin(req, res, next) {
-  const authHeader = req.headers.authorization || "";
-
-  if (!authHeader.startsWith("Bearer ")) {
-    return res.status(401).json({
-      success: false,
-      error: "Admin token missing. Please login again.",
-    });
-  }
-
-  const token = authHeader.slice(7).trim();
-
-  if (!token) {
-    return res.status(401).json({
-      success: false,
-      error: "Admin token missing. Please login again.",
-    });
-  }
-
-  try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET, {
-      algorithms: ["HS256"],
-    });
-
-    if (decoded.role !== "admin") {
-      return res.status(403).json({
-        success: false,
-        error: "Admin access required.",
-      });
-    }
-
-    req.admin = decoded;
-    next();
-    } catch (error) {
-    console.error("ADMIN JWT VERIFICATION FAILED:", {
-      name: error.name,
-      message: error.message,
-    });
-
-    return res.status(401).json({
-      success: false,
-      error: "Invalid or expired admin token.",
-    });
-  }
-}
 
 // ==================================================
 // HELPERS
@@ -452,8 +483,86 @@ function normalizePayload(body = {}, existing = {}) {
     body.time ?? existing.time
   );
 
+  const gameMode =
+    cleanText(
+      body.mode ??
+      body.game_mode ??
+      existing.game_mode
+    ) || "Solo";
+
+  const matchType =
+    cleanText(
+      body.type ??
+      body.match_type ??
+      existing.match_type
+    ) || "Classic";
+
+  // Solo Classic (mode === 'solo' and type !== 'tdm') dynamic prize pool rules
+  if (isSoloDynamicMode({ mode: gameMode, type: matchType })) {
+    const soloValidation = validateSoloTournamentInput({
+      entryFee: body.entryFee ?? body.entry_fee ?? existing.entry_fee,
+      totalSlots:
+        body.totalSlots ??
+        body.total_slots ??
+        body.slots ??
+        existing.slots ??
+        50,
+    });
+
+    if (!soloValidation.ok) {
+      throw new Error(soloValidation.error);
+    }
+
+    return {
+      tournament_name: name,
+      game_mode: gameMode,
+      match_type: matchType,
+      map:
+        cleanText(body.map ?? existing.map) ||
+        "Erangel",
+      date,
+      time,
+      entry_fee: soloValidation.normalized.entry_fee,
+      prize_pool: soloValidation.normalized.prize_pool,
+      per_kill: soloValidation.normalized.per_kill,
+      commission_percent: soloValidation.normalized.commission_percent,
+      payout_model: soloValidation.normalized.payout_model,
+      slots: soloValidation.normalized.total_slots,
+      rules: cleanText(
+        body.description ??
+        body.rules ??
+        existing.rules
+      ),
+      image_url:
+        cleanText(
+          body.image ??
+          body.image_url ??
+          existing.image_url
+        ) || null,
+      published:
+        status === "Cancelled" ||
+        status === "Completed" ||
+        status === "Live"
+          ? false
+          : published,
+      tournament_status: status,
+      status:
+        status === "Cancelled"
+          ? "cancelled"
+          : status === "Completed"
+            ? "completed"
+            : status === "Live"
+              ? "published"
+              : published
+                ? "published"
+                : "draft",
+      updated_at: new Date().toISOString(),
+    };
+  }
+
   const slots = numberValue(
     body.totalSlots ??
+    body.total_slots ??
     body.slots ??
     existing.slots ??
     50,
@@ -465,19 +574,9 @@ function normalizePayload(body = {}, existing = {}) {
   return {
     tournament_name: name,
 
-    game_mode:
-      cleanText(
-        body.mode ??
-        body.game_mode ??
-        existing.game_mode
-      ) || "Solo",
+    game_mode: gameMode,
 
-    match_type:
-      cleanText(
-        body.type ??
-        body.match_type ??
-        existing.match_type
-      ) || "Classic",
+    match_type: matchType,
 
     map:
       cleanText(body.map ?? existing.map) ||
@@ -575,6 +674,18 @@ function toClientTournament(row, joinedPlayers = 0) {
 
     perKill: Number(row.per_kill || 0),
     per_kill: Number(row.per_kill || 0),
+
+    commissionPercent:
+      row.commission_percent !== undefined && row.commission_percent !== null
+        ? Number(row.commission_percent)
+        : null,
+    commission_percent:
+      row.commission_percent !== undefined && row.commission_percent !== null
+        ? Number(row.commission_percent)
+        : null,
+
+    payoutModel: row.payout_model || null,
+    payout_model: row.payout_model || null,
 
     totalSlots: Number(row.slots || 50),
     slots: Number(row.slots || 50),
@@ -855,10 +966,23 @@ function makePlayerResult(join, result = null) {
     join_id: join.id,
     tournament_id: join.tournament_id,
 
-    player_name: join.player_name || "",
-    bgmi_id: join.bgmi_id || "",
-    profile_name: join.profile_name || "",
     profile_id: join.profile_id || "",
+    profile_name: join.profile_name || "",
+    player_name: join.player_name || "",
+    bgmi_name: join.bgmi_name || join.player_name || "",
+    bgmi_id: join.bgmi_id || "",
+
+    match_key: join.match_key || result?.match_key || "",
+    entry_fee_paid:
+      join.entry_fee_paid !== undefined && join.entry_fee_paid !== null
+        ? Number(join.entry_fee_paid)
+        : null,
+    payment_status: join.payment_status || "",
+    refunded_at: join.refunded_at || null,
+    refund_amount:
+      join.refund_amount !== undefined && join.refund_amount !== null
+        ? Number(join.refund_amount)
+        : null,
 
     kills: Number(result?.kills || 0),
     rank_position: result?.rank_position ?? null,
@@ -932,17 +1056,43 @@ function groupBy(items, keyFn) {
 // HEALTH
 // ==================================================
 
+app.get("/", (req, res) => {
+  res.json({
+    success: true,
+    message: "BGMI Tournament Management Server running",
+    port: PORT,
+    databaseConfigured: supabaseConfigured,
+    endpoints: {
+      health: "/health",
+      testSupabase: "/api/test-supabase",
+      upcomingTournaments: "/api/tournaments",
+      liveTournaments: "/api/live-tournaments",
+      tournamentHistory: "/api/tournament-history",
+    },
+  });
+});
+
 app.get("/health", (req, res) => {
   res.json({
     success: true,
     message: "BGMI Tournament Management Server running",
     port: PORT,
+    databaseConfigured: supabaseConfigured,
   });
 });
 
 app.get(
   "/api/test-supabase",
   asyncHandler(async (req, res) => {
+    if (!supabaseConfigured) {
+      return res.status(503).json({
+        success: false,
+        configured: false,
+        error:
+          "Supabase is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      });
+    }
+
     const { error } = await supabase
       .from(TABLE)
       .select("tournament_id")
@@ -2796,6 +2946,12 @@ app.get(
 );
 
 // ==================================================
+// SOLO DYNAMIC PRIZE POOL ADMIN ROUTES
+// ==================================================
+
+app.use(createSoloRouter(supabase, { clearPublicCache }));
+
+// ==================================================
 // 404 ROUTE
 // ==================================================
 
@@ -2827,97 +2983,16 @@ app.use((err, req, res, next) => {
   });
 });
 
-// ==================================================
-// DAILY TOURNAMENT SCHEDULER
-// ==================================================
-
-async function processDailyTournaments() {
-  const today = getIndiaDate();
-
-  const { data: rules, error } = await supabase
-    .from("daily_tournament_rules")
-    .select("source_tournament_id, next_run_date")
-    .eq("active", true)
-    .lte("next_run_date", today)
-    .order("next_run_date", { ascending: true });
-
-  if (error) {
-    console.error(
-      "Daily repeat rules fetch failed:",
-      error
-    );
-    return;
-  }
-
-  // Koi rule due nahi hai to chupchap wapas (har minute log nahi)
-  if (!rules || rules.length === 0) return;
-
-  console.log("DAILY SCHEDULER: due rules:", rules.length, "date:", today);
-
-  for (const rule of rules) {
-    try {
-      // Use next_run_date so missed dates are also generated.
-      const { data, error } = await supabase.rpc(
-        "create_daily_tournament",
-        {
-          p_source_tournament_id: rule.source_tournament_id,
-          p_run_date: rule.next_run_date,
-        }
-      );
-
-      if (error) {
-        console.error(
-          "Daily tournament creation failed:",
-          rule.source_tournament_id,
-          error
-        );
-        continue;
-      }
-
-      console.log(
-        "Daily tournament scheduler:",
-        rule.source_tournament_id,
-        data
-      );
-    } catch (error) {
-      console.error(
-        "Daily scheduler error:",
-        rule.source_tournament_id,
-        error
-      );
-    }
-  }
-
-  // Naye tournaments bane hain, public lists fresh dikhni chahiye
-  clearPublicCache();
-}
-
-// Every minute check whether a daily tournament is due.
-cron.schedule(
-  "* * * * *",
-  () => {
-    processDailyTournaments().catch((error) => {
-      console.error("Daily scheduler failed:", error);
-    });
-  },
-  {
-    timezone: "Asia/Kolkata",
-  }
-);
-
-// Check once immediately when server starts.
-processDailyTournaments().catch((error) => {
-  console.error("Initial daily scheduler check failed:", error);
-});
+// Automatic cron scheduler removed for manual Solo admin control.
 
 // ==================================================
 // START SERVER
 // ==================================================
 
-app.listen(PORT, () => {
+app.listen(PORT, "0.0.0.0", () => {
   console.log("-------------------------------------");
   console.log("BGMI TOURNAMENT MANAGEMENT SERVER");
-  console.log(`Server running on port ${PORT}`);
+  console.log(`Server running on http://0.0.0.0:${PORT}`);
   console.log(`Health: http://localhost:${PORT}/health`);
   console.log(`Supabase test: http://localhost:${PORT}/api/test-supabase`);
   console.log("Allowed frontend origins:", allowedOrigins);
